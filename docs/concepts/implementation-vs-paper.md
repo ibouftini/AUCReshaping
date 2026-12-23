@@ -6,6 +6,11 @@ search on 2026-11-05 found no public code from the authors, and the paper has no
 
 Page numbers refer to the 16-page PDF of Bhat et al., *Scientific Reports* 13, 21097 (2023).
 
+As a check of the whole method, `test_training_matches_a_literal_reading_of_the_paper` trains a small model
+twice: with this library, and with a literal version of the paper's recipe in plain loops. Both end with the
+same weights, with and without class weights. The two share the floor and the window of scores described
+below, because the paper does not define them.
+
 ## Naming
 
 **"AUCReshaping" alone means the paper's form**: `mode="prob"`, Eq. 1. Every other mode or variant

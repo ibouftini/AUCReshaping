@@ -477,3 +477,117 @@ def test_integrity_reports_the_data_fingerprints(tmp_path: Path) -> None:
     study = xa.load_study(tmp_path)
     study[0]["data"], study[1]["data"] = {"a": "x"}, {"a": "y"}
     assert len(xa.integrity(study)["data_fingerprints"]) == 2
+
+
+def _mass(root: Path, code: str, seed: int, mass: float, capped: float, overlap: float) -> None:
+    folder = root / "worker-0" / "sealed"
+    folder.mkdir(parents=True, exist_ok=True)
+    history = [
+        {
+            "epoch": e, "boosted_fraction": 0.5, "recipient_overlap": 0.6,
+            "recipient_mass_overlap": overlap, "extra_mass": mass * e, "capped_share": capped,
+        }
+        for e in (1, 2)
+    ]  # fmt: skip
+    content = {"arm": "x", "params": {}, "history": history}
+    (folder / f"pc_{code}_{seed}.json").write_text(json.dumps(content))
+
+
+def test_the_extra_gradient_the_cap_and_the_overlap_by_gradient_are_reported(
+    tmp_path: Path,
+) -> None:
+    _mass(tmp_path, CODES["matched_random_6x"], 2000, 10.0, 0.1, 0.9)
+    _mass(tmp_path, CODES["matched_random_6x"], 2001, 20.0, 0.3, 0.7)
+    out = xa.boost_summary(tmp_path, CODES)["matched_random_6x"]
+    assert out["extra_mass_by_epoch"] == pytest.approx([15.0, 30.0])
+    assert out["extra_mass_by_seed"] == {2000: pytest.approx(30.0), 2001: pytest.approx(60.0)}
+    assert out["capped_by_epoch"] == pytest.approx([0.2, 0.2])
+    assert out["mass_overlap_by_epoch"] == pytest.approx([0.8, 0.8])
+
+
+def _report(tmp_path: Path, gains: dict[str, float], control_mass: float = 1.0) -> dict[str, Any]:
+    root = _study(tmp_path / "study", gains)
+    for seed in SEEDS:
+        _mass(root, CODES["aucreshape_6x"], seed, 10.0, 0.0, 1.0)
+        _mass(root, CODES["matched_random_6x"], seed, 10.0 * control_mass, 0.0, 0.9)
+    # Below about 120 replicates, the smallest bootstrap p-value cannot survive Holm over three.
+    report = _analyse(root, n_boot=200 if gains else 50)
+    report["boost"] = xa.boost_summary(root, CODES)
+    report["conclusion"] = xa.conclude(report)
+    return report
+
+
+def _p1(report: dict[str, Any]) -> str:
+    return str(report["rules"]["val_sens"]["contrasts"][0]["claim"])
+
+
+def test_a_gain_on_targeting_counts_when_both_checks_pass(tmp_path: Path) -> None:
+    report = _report(tmp_path, {"aucreshape_6x": 1.5}, control_mass=1.05)
+    checks = report["conclusion"]["validity"]
+    assert checks["V1"]["ok"]
+    assert checks["V2"]["ok"]
+    assert checks["V2"]["ratio"] == pytest.approx(1.05)
+    assert _p1(report).startswith("gain")
+    assert report["conclusion"]["p1"] == _p1(report)
+
+
+@pytest.mark.parametrize("mass", [0.85, 1.15])
+def test_unequal_extra_gradient_withholds_the_credit_for_targeting(
+    tmp_path: Path, mass: float
+) -> None:
+    out = _report(tmp_path, {"aucreshape_6x": 1.5}, control_mass=mass)["conclusion"]
+    assert not out["validity"]["V2"]["ok"]
+    assert "cannot be credited to targeting" in out["p1"]
+
+
+def test_a_control_below_ce_withholds_the_credit_for_targeting(tmp_path: Path) -> None:
+    out = _report(tmp_path, {"aucreshape_6x": 0.5, "matched_random_6x": -1.5})["conclusion"]
+    assert not out["validity"]["V1"]["ok"]
+    assert "cannot be credited to targeting" in out["p1"]
+
+
+def test_missing_gradient_records_cannot_pass_the_check(tmp_path: Path) -> None:
+    report = _analyse(_study(tmp_path, {"aucreshape_6x": 1.5}))
+    assert not xa.conclude(report)["validity"]["V2"]["ok"]
+
+
+@pytest.mark.parametrize(
+    ("gains", "case"),
+    [
+        ({"aucreshape": 1.5}, "A"),
+        ({"aucreshape": 1.5, "weighted_bce": 1.5}, "B"),
+        ({}, "C"),
+        ({"weighted_bce": 1.5}, "D"),
+        ({"aucreshape": 0.8, "weighted_bce": 2.5}, "D"),
+    ],
+)
+def test_the_case_follows_from_p2_and_p3(
+    tmp_path: Path, gains: dict[str, float], case: str
+) -> None:
+    assert _report(tmp_path, gains)["conclusion"]["case"] == case
+
+
+def test_the_conclusion_flags_a_weak_baseline_and_disagreeing_readouts(tmp_path: Path) -> None:
+    report = _report(tmp_path, {})
+    out = report["conclusion"]
+    ce = [row["auc"] for row in report["rules"]["val_sens"]["arms"]["ce"]]
+    assert out["ce_auc"] == pytest.approx(np.mean(ce))
+    assert out["ce_auc_below_published_range"] is bool(np.mean(ce) < 0.7585)
+    contrast = report["rules"]["val_sens"]["contrasts"][1]
+    contrast["delta"], contrast["at_val_threshold"]["delta"] = 1.0, -1.0
+    assert xa.conclude(report)["readouts_disagree"] == ["P2"]
+
+
+def test_a_missing_contrast_leaves_the_case_open(tmp_path: Path) -> None:
+    report = _report(tmp_path, {})
+    report["rules"]["val_sens"]["contrasts"].pop(1)
+    assert xa.conclude(report)["case"] == "undetermined"
+
+
+def test_the_report_prints_the_conclusion_and_the_gradient_records(tmp_path: Path) -> None:
+    text = xa.markdown(_report(tmp_path, {"aucreshape": 1.5}))
+    assert "Case A" in text
+    assert "extra gradient" in text
+    assert "overlap by gradient" in text
+    assert "weight cap" in text
+    text.encode("ascii")

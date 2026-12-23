@@ -46,6 +46,16 @@ SECONDARY = (("S1", AR_6X, "matched_above_6x"), ("S2", AR_6X, "weighted_bce"), (
 # A control that falls below CE would make a gain on P1 or S1 look like targeting.
 CHECKS = (("C1", "matched_random_6x", "ce"), ("C2", "matched_above_6x", "ce"))
 NOT_A_CLAIM = "sensitivity analysis, not a claim: "
+# Fixed by the protocol's amendment 1, before unblinding.
+COMPARABLE_MASS = (0.90, 1.10)  # the control's total extra gradient over AUCReshaping's
+PUBLISHED_AUC = 0.7585  # the lowest published effusion AUC on the official list (section 5)
+CASES = {
+    "A": "AUCReshaping beat a tuned class weight in this setup",
+    "B": "AUCReshaping beat the baseline, but was not shown to beat a tuned class weight",
+    "C": "no advantage over the baseline or a tuned class weight was shown in this setup",
+    "D": "AUCReshaping did worse than a tuned class weight or the baseline in this setup",
+    "undetermined": "a primary contrast is missing, so no case applies",
+}
 _DIFFERENCES = {w for w in WORDINGS if "gain" in w or "loss" in w}
 Entry = dict[str, Any]
 
@@ -390,7 +400,7 @@ def analyse(study: Sequence[Entry], codes: dict[str, str], n_boot: int = 2000) -
 
 
 def boost_summary(root: Path, codes: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
-    """Return, per arm, the share of positives boosted and the recipients' overlap, per epoch.
+    """Return, per arm, who was boosted and how much extra gradient was given, per epoch.
 
     It reads the sealed files, so it runs only after unblinding. Without the share of boosted
     positives and the overlap, a tie could not be read: a control that overlaps the flagged set has
@@ -403,18 +413,29 @@ def boost_summary(root: Path, codes: dict[str, str] | None = None) -> dict[str, 
     codes : dict, optional
         The code of each arm. Two arms can share a loss and differ in setting, so with codes the
         runs are grouped by code; without them, by the loss named in the sealed file.
+
+    Returns
+    -------
+    dict
+        Per arm: the share boosted, the recipients' overlap by count and by gradient, the extra
+        gradient and how often the weight cap was hit, each averaged over seeds per epoch; and
+        ``extra_mass_by_seed``, the total over training. None where nothing was logged.
     """
     arm_of = {code: arm for arm, code in (codes or {}).items()}
     runs: dict[str, list[list[dict[str, Any]]]] = {}
+    totals: dict[str, dict[int, float]] = {}
     for path in sorted(root.rglob("sealed/*.json")):
         content = json.loads(path.read_text())
         if "history" in content:
             name = arm_of.get(path.stem.split("_")[1], content["arm"])
             runs.setdefault(name, []).append(content["history"])
+            mass = [epoch.get("extra_mass") for epoch in content["history"]]
+            if None not in mass:
+                totals.setdefault(name, {})[int(path.stem.split("_")[2])] = float(sum(mass))
 
     def by_epoch(histories: list[list[dict[str, Any]]], field: str) -> list[float] | None:
         epochs = min(len(history) for history in histories)
-        rows = [[history[e][field] for history in histories] for e in range(epochs)]
+        rows = [[history[e].get(field) for history in histories] for e in range(epochs)]
         if all(value is None for row in rows for value in row):
             return None
         return [float(np.mean([v for v in row if v is not None])) for row in rows]
@@ -423,8 +444,83 @@ def boost_summary(root: Path, codes: dict[str, str] | None = None) -> dict[str, 
         arm: {
             "boosted_by_epoch": by_epoch(histories, "boosted_fraction"),
             "overlap_by_epoch": by_epoch(histories, "recipient_overlap"),
+            "mass_overlap_by_epoch": by_epoch(histories, "recipient_mass_overlap"),
+            "extra_mass_by_epoch": by_epoch(histories, "extra_mass"),
+            "capped_by_epoch": by_epoch(histories, "capped_share"),
+            "extra_mass_by_seed": totals.get(arm),
         }
         for arm, histories in runs.items()
+    }
+
+
+def _validity(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Check whether a gain on P1 may be credited to targeting (protocol, section 8)."""
+    checks = {c["name"]: c for c in report["rules"][PRIMARY_RULE]["checks"]}
+    control = checks.get("C1")
+    boost = report.get("boost", {})
+    ours = boost.get(AR_6X, {}).get("extra_mass_by_seed") or {}
+    theirs = boost.get("matched_random_6x", {}).get("extra_mass_by_seed") or {}
+    ratios = {seed: theirs[seed] / ours[seed] for seed in sorted(set(ours) & set(theirs))}
+    ratio = float(np.mean(list(ratios.values()))) if ratios else None
+    low, high = COMPARABLE_MASS
+    return {
+        "V1": {
+            "what": "the control is not below CE",
+            "ok": control is not None and control["hi"] >= 0,
+            "interval": None if control is None else [control["lo"], control["hi"]],
+        },
+        "V2": {
+            "what": "comparable extra gradient, control over AUCReshaping",
+            "ok": ratio is not None and low <= ratio <= high,
+            "ratio": ratio,
+            "by_seed": ratios,
+        },
+    }
+
+
+def conclude(report: dict[str, Any]) -> dict[str, Any]:
+    """Name the conclusion by the rules fixed before unblinding, so that no one chooses it.
+
+    Parameters
+    ----------
+    report : dict
+        From ``analyse``, with ``boost`` from ``boost_summary``. Without ``boost``, V2 fails.
+
+    Returns
+    -------
+    dict
+        ``case``, A to D, and its ``headline``, read from P2 and P3; ``p1``, its wording after the
+        validity checks; ``validity``; ``ce_auc`` and whether it is below the published range; and
+        ``readouts_disagree``, the contrasts whose sign differs at the validation threshold.
+    """
+    content = report["rules"][PRIMARY_RULE]
+    contrasts = {c["name"]: c for c in content["contrasts"]}
+    claims = {name: str(c["claim"]) for name, c in contrasts.items()}
+    validity = _validity(report)
+    failed = [name for name, check in validity.items() if not check["ok"]]
+    p1 = claims.get("P1")
+    if p1 is not None and p1.startswith("gain") and failed:
+        p1 = f"{p1}; it cannot be credited to targeting ({', '.join(failed)} failed)"
+    if "P2" not in claims or "P3" not in claims:
+        case = "undetermined"
+    elif claims["P2"].startswith("loss") or claims["P3"].startswith("loss"):
+        case = "D"
+    elif claims["P2"].startswith("gain"):
+        case = "A"
+    else:
+        case = "B" if claims["P3"].startswith("gain") else "C"
+    ce = [row["auc"] for row in content["arms"].get("ce", [])]
+    ce_auc = float(np.mean(ce)) if ce else None
+    return {
+        "case": case,
+        "headline": CASES[case],
+        "p1": p1,
+        "validity": validity,
+        "ce_auc": ce_auc,
+        "ce_auc_below_published_range": None if ce_auc is None else ce_auc < PUBLISHED_AUC,
+        "readouts_disagree": [
+            name for name, c in contrasts.items() if c["delta"] * c["at_val_threshold"]["delta"] < 0
+        ],
     }
 
 
@@ -484,6 +580,8 @@ def markdown(report: dict[str, Any]) -> str:
         f"Failed runs: {report['failed'] or 'none'}.",
         "",
     ]
+    if "conclusion" in report:
+        lines += _conclusion_lines(report["conclusion"])
     for rule, content in report["rules"].items():
         marker = " (primary)" if rule == report["primary_rule"] else ""
         lines += [f"## Selection rule: {rule}{marker}", ""]
@@ -522,13 +620,38 @@ def markdown(report: dict[str, Any]) -> str:
             ]
         lines += ["", f"Noise floor, CE repeats: {content['noise_floor']}", ""]
     if "boost" in report:
-        lines += ["## Boosted share and overlap, per epoch", ""]
+        lines += ["## Boosted share, overlap and extra gradient, per epoch", ""]
         for arm, content in report["boost"].items():
             lines.append(
                 f"- {arm}: boosted {_fractions(content['boosted_by_epoch'])}; "
-                f"overlap {_fractions(content['overlap_by_epoch'])}"
+                f"overlap by count {_fractions(content['overlap_by_epoch'])}; "
+                f"overlap by gradient {_fractions(content['mass_overlap_by_epoch'])}; "
+                f"extra gradient {_fractions(content['extra_mass_by_epoch'])}; "
+                f"share of batches at the weight cap {_fractions(content['capped_by_epoch'])}"
             )
     return "\n".join(lines)
+
+
+def _conclusion_lines(conclusion: dict[str, Any]) -> list[str]:
+    v1, v2 = conclusion["validity"]["V1"], conclusion["validity"]["V2"]
+    ratio = "not logged" if v2["ratio"] is None else f"{v2['ratio']:.3f}"
+    below = conclusion["ce_auc_below_published_range"]
+    return [
+        "## Conclusion, by the rules fixed before unblinding",
+        "",
+        f"- Case {conclusion['case']}: {conclusion['headline']}.",
+        f"- Targeting (P1): {conclusion['p1'] or 'not available'}.",
+        f"- V1, {v1['what']}: {'pass' if v1['ok'] else 'fail'}.",
+        f"- V2, {v2['what']}: {'pass' if v2['ok'] else 'fail'} (ratio {ratio}).",
+        f"- CE test AUC {_optional_auc(conclusion['ce_auc'])}; below the published range: "
+        f"{'yes' if below else 'no'}.",
+        f"- Sign differs at the validation threshold: {conclusion['readouts_disagree'] or 'none'}.",
+        "",
+    ]
+
+
+def _optional_auc(value: float | None) -> str:
+    return "not available" if value is None else f"{value:.4f}"
 
 
 def _contrast_row(c: dict[str, Any]) -> str:
@@ -582,6 +705,7 @@ def main() -> None:
     codes = json.loads(args.codes.read_text())
     report = analyse(load_study(args.results), codes, args.n_boot)
     report["boost"] = boost_summary(args.results, codes)
+    report["conclusion"] = conclude(report)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
     args.out.write_text(markdown(report))

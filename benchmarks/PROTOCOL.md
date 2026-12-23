@@ -293,7 +293,44 @@ GPU, beyond the budget unless it is raised:
 
 ## 14. Amendments
 
-None yet.
+### Amendment 1, 2026-12-20
+
+Written on 2026-12-20 and published on 2026-12-23, after all 60 confirmatory runs had finished and before any was decoded.
+Until then, only completeness had been checked. It changes no arm, setting, seed, comparison or claim rule.
+
+**The credit for targeting gets numbers.** Section 8 says a gain on P1 counts only under two conditions. They are now:
+
+- **V1:** the interval of C1, the matched random control minus CE, is not entirely below 0.
+- **V2:** the control's total extra gradient over training, divided by AUCReshaping's on the same seed and averaged over
+  seeds, is between 0.90 and 1.10.
+
+If either fails, the gain is reported with its interval and the statement that it cannot be credited to targeting.
+
+**The headline is fixed for every outcome.** It is read from P2 and P3, after Holm correction, and the code names the case:
+
+| Case | When | Headline |
+|---|---|---|
+| A | P2 is a gain, and P3 is not a loss | It beat a tuned class weight in this setup |
+| B | P3 is a gain, and P2 is neither a gain nor a loss | It beat the baseline, but was not shown to beat a tuned class weight |
+| C | Neither a gain nor a loss on P2 and P3 | No advantage over either was shown in this setup |
+| D | P2 or P3 is a loss | It did worse than the arm named, in this setup |
+
+Whatever the case, no seeds or arms are added. If the mean CE test AUC is below 0.7585, the lowest published value in
+section 5, every result says so.
+
+**Readouts the report lacked.** Section 8 promises the extra gradient of each arm, the overlap by gradient and how often the
+control hit its weight cap. The runs log all three, but the report did not print them. It does now.
+
+**Secondary studies.**
+
+- Credit card: 10 new data splits, designed and run on 2026-11-07.
+- Synthetic confirmation: designed, run and read on 2026-12-20. Its settings were frozen at those of the exploratory lab,
+  and its predictions were written before the runs.
+- Neither design was public before its runs. Both are descriptive or synthetic, and neither can change the headline.
+- Items 3 to 8 of section 13 are cut, because the project ends here. So the conclusions rest on one dataset, one finding and
+  one set of starting weights.
+
+**Compute.** A kernel of 12 runs took about 7.7 GPU session hours, so the 60 runs take about 38.5, not 34.5.
 
 ## 15. Reproducing
 
